@@ -210,6 +210,16 @@ def run_search(conn, args, rerank: bool | None = None) -> list:
     return [(*rows[i][:6], sc[i], *rows[i][7:]) for i in order][:args.top]
 
 
+def no_chunks_hint(conn) -> str:
+    """Подсказка, если искать пока негде. Без неё первый поиск сразу после
+    импорта отвечает «ничего не найдено», и это похоже на правду."""
+    if conn.execute("SELECT EXISTS (SELECT 1 FROM chunks)").fetchone()[0]:
+        return ""
+    return ("искать пока негде: чанки не нарезаны. Сначала\n"
+            "  python3 scripts/build_chunks.py --all --write\n"
+            "для поиска по смыслу затем ещё scripts/embed_chunks.py --all")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("query")
@@ -229,6 +239,10 @@ def main() -> int:
     args = ap.parse_args()
 
     with psycopg.connect(DSN) as conn:
+        hint = no_chunks_hint(conn)
+        if hint:
+            print(hint, file=sys.stderr)
+            return 2
         rows = run_search(conn, args)
 
     if not rows:

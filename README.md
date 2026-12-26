@@ -105,6 +105,7 @@ export VK_OWN_NICKNAMES="прозвище,ник"             # identify_deleted
 docker compose -f db/docker-compose.yml up -d      # поднять базу
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
+.venv/bin/python scripts/analyze_participation.py   # разметить диалоги: нужно импорту
 .venv/bin/python scripts/db_import.py all           # архив → БД (идемпотентно)
 .venv/bin/python scripts/export_chat.py --list      # какие диалоги есть
 .venv/bin/python scripts/export_chat.py --peer 123456789 --max-size 2

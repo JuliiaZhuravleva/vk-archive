@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RAW = ROOT / "data" / "raw" / "messages"
 PROC = ROOT / "data" / "processed"
 TRANS = PROC / "transcription"
+VOICE_DIR = ROOT / "data" / "media" / "voice"
 
 MSK = ZoneInfo("Europe/Moscow")
 MONTHS = {"янв": 1, "фев": 2, "мар": 3, "апр": 4, "мая": 5, "июн": 6,
@@ -90,8 +91,46 @@ def extract_text(body: str) -> str:
     return clean_text(rest)
 
 
+def page_rows(pid: int, text: str, page_name: str, seen: set) -> tuple:
+    """(сообщения, вложения) одной страницы диалога.
+
+    `seen` — уже встреченные id сообщений, общий на весь диалог: на стыке
+    страниц одно сообщение может попасться дважды, и повтор пропускается
+    целиком, вместе с вложениями. Сравнивать сами вложения нельзя: у
+    аудиозаписей нет ссылок, и пять разных песен в одном сообщении выглядят
+    пятью копиями одной — так от них оставалась единственная.
+    """
+    msg_rows, att_rows = [], []
+    parts = MSG_SPLIT.split(text)
+    for i in range(1, len(parts) - 1, 2):
+        mid, body = int(parts[i]), parts[i + 1]
+        if mid in seen:
+            continue
+        seen.add(mid)
+        hdr = HEADER.search(body)
+        # Имя берётся из HTML напрямую, а не через extract_text, так
+        # что сущности надо снимать здесь: иначе имя с эмодзи вида
+        # «&#127800;» уезжает в чанки и в экспорт как есть.
+        sender = html_mod.unescape(hdr.group(1)).strip() if hdr else "?"
+        msg_rows.append((pid, mid, parse_date(body), sender, sender == "Вы",
+                         extract_text(body), page_name))
+        for att_type, url in ATT.findall(body):
+            kind = att_kind(att_type, url)
+            local = None
+            if kind == "voice" and url:
+                p = VOICE_DIR / (hashlib.sha1(url.encode()).hexdigest()[:16] + ".ogg")
+                local = str(p.relative_to(ROOT)) if p.exists() else None
+            att_rows.append((pid, mid, att_type, kind, url or None,
+                             local, bool(local) if kind == "voice" else None))
+    return msg_rows, att_rows
+
+
 def stage_dialogs(conn) -> None:
-    data = json.loads((PROC / "participation.json").read_text(encoding="utf-8"))
+    src = PROC / "participation.json"
+    if not src.exists():
+        sys.exit("нет participation.json — сначала разметь диалоги: "
+                 "python3 scripts/analyze_participation.py")
+    data = json.loads(src.read_text(encoding="utf-8"))
     with conn.cursor() as cur:
         for pid, r in data.items():
             cur.execute("""
@@ -103,6 +142,7 @@ def stage_dialogs(conn) -> None:
                     -- имени из архива: VK отдаёт «DELETED» для удалённых
                     -- аккаунтов, а мы знаем, кто это был.
                     name = COALESCE(dialogs.meta->>'name_manual', EXCLUDED.name),
+                    kind = EXCLUDED.kind,
                     useless = EXCLUDED.useless,
                     total_msgs = EXCLUDED.total_msgs,
                     own_msgs = EXCLUDED.own_msgs,
@@ -120,32 +160,14 @@ def stage_dialogs(conn) -> None:
 def stage_messages(conn) -> None:
     dirs = sorted((d for d in RAW.iterdir() if d.is_dir()),
                   key=lambda d: int(d.name))
-    voice_dir = ROOT / "data" / "media" / "voice"
     for n, peer_dir in enumerate(dirs, 1):
         pid = int(peer_dir.name)
-        msg_rows, att_rows = [], []
+        msg_rows, att_rows, seen = [], [], set()
         for page in peer_dir.glob("messages*.html"):
             text = page.read_bytes().decode("cp1251", errors="replace")
-            parts = MSG_SPLIT.split(text)
-            for i in range(1, len(parts) - 1, 2):
-                mid, body = int(parts[i]), parts[i + 1]
-                hdr = HEADER.search(body)
-                # Имя берётся из HTML напрямую, а не через extract_text, так
-                # что сущности надо снимать здесь: иначе имя с эмодзи вида
-                # «&#127800;» уезжает в чанки и в экспорт как есть.
-                sender = html_mod.unescape(hdr.group(1)).strip() if hdr else "?"
-                msg_rows.append((
-                    pid, mid, parse_date(body), sender, sender == "Вы",
-                    extract_text(body), page.name))
-                for att_type, url in ATT.findall(body):
-                    kind = att_kind(att_type, url)
-                    local = None
-                    if kind == "voice" and url:
-                        p = voice_dir / (hashlib.sha1(url.encode())
-                                         .hexdigest()[:16] + ".ogg")
-                        local = str(p.relative_to(ROOT)) if p.exists() else None
-                    att_rows.append((pid, mid, att_type, kind, url or None,
-                                     local, bool(local) if kind == "voice" else None))
+            msgs, atts = page_rows(pid, text, page.name, seen)
+            msg_rows += msgs
+            att_rows += atts
         with conn.cursor() as cur:
             # Upsert, а НЕ delete+insert: id сообщений переиспользуются
             # транскриптами и вложениями (внешние ключи), и стирать их нельзя —
@@ -155,11 +177,7 @@ def stage_messages(conn) -> None:
                     sent_at timestamptz, sender text, is_own boolean,
                     text text, page_file text) ON COMMIT DROP""")
             with cur.copy("COPY msg_stage FROM STDIN") as cp:
-                seen = set()
                 for row in msg_rows:
-                    if row[1] in seen:      # дубль data-id на стыке страниц
-                        continue
-                    seen.add(row[1])
                     cp.write_row(row)
             cur.execute("""
                 INSERT INTO messages (peer_id, vk_msg_id, sent_at, sender,
@@ -175,18 +193,11 @@ def stage_messages(conn) -> None:
                     att_type text, kind text, url text, local_path text,
                     download_ok boolean) ON COMMIT DROP""")
             with cur.copy("COPY att_stage FROM STDIN") as cp:
-                # Дедуп нужен здесь так же, как и для сообщений: одно и то же
-                # сообщение попадается на стыке страниц messages*.html дважды,
-                # и без этого в att_stage уезжают две одинаковые строки. Guard
-                # ниже их не спасает — он смотрит на снимок таблицы до начала
-                # запроса и обе строки пропускает. Так в базе завелись 1574
-                # лишних вложения (аудиозаписи, фото; голосовых среди них нет).
-                seen_att = set()
+                # Повторы сообщений со стыка страниц уже отсеяны в page_rows.
+                # Без этого сюда уезжали бы две одинаковые строки, и guard ниже
+                # их не поймал бы: он смотрит на снимок таблицы до начала
+                # запроса и пропускает обе.
                 for row in att_rows:
-                    key = (row[1], row[2], row[4])   # vk_msg_id, тип, url
-                    if key in seen_att:
-                        continue
-                    seen_att.add(key)
                     cp.write_row(row)
             # Вложения добавляем только тем сообщениям, у которых их ещё нет —
             # иначе повторный импорт наплодит дубликаты (естественного ключа
