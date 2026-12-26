@@ -25,6 +25,16 @@ YEAR = re.compile(r", \d{1,2} \w{3} (\d{4}) в")
 MIN_OWN = 30      # пороги «реального участия»
 MIN_SHARE = 0.02
 
+CHAT_BASE = 2_000_000_000     # id бесед: 2000000001, 2000000002, …
+
+
+def dialog_kind(peer_id: int) -> str:
+    """Тип диалога по числу, а не по началу строки: беседа 2000001000 не
+    начинается с «2000000», а у обычного пользователя 20000001 — начинается."""
+    if peer_id > CHAT_BASE:
+        return "chat"
+    return "community" if peer_id < 0 else "user"
+
 
 def main() -> None:
     names = dict(re.findall(
@@ -51,8 +61,7 @@ def main() -> None:
                 if y:
                     years.add(int(y.group(1)))
         share = mine / total if total else 0.0
-        kind = ("chat" if pid.startswith("2000000")
-                else "community" if pid.startswith("-") else "user")
+        kind = dialog_kind(int(pid))
         result[pid] = {
             "name": names.get(pid, pid),
             "kind": kind,
@@ -64,6 +73,7 @@ def main() -> None:
             "years": sorted(years),
             "useless": mine < MIN_OWN and share < MIN_SHARE,
         }
+    OUT.parent.mkdir(parents=True, exist_ok=True)     # первый запуск на чистом клоне
     OUT.write_text(json.dumps(result, ensure_ascii=False, indent=1),
                    encoding="utf-8")
 
